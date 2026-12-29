@@ -61,6 +61,9 @@ is moved, any existing credential strings will fail to decode.
 The `master.seed` file should be protected as read-only by the user, similar to 
 SSH keys (`chmod 600 master.seed`).  
 
+A `master.seed` file must be at least 1024 bytes, including any custom seed you
+supply. `InitFailure` is raised if it is empty or shorter.
+
 Credential strings are also signed by the OS-level username as reported by 
 `getpass.getuser()`.  If cross-system and/or multi-user decode is required, 
 the `master.seed` file must be shared and specified on load, as well as a 

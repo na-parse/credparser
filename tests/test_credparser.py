@@ -5,10 +5,17 @@ import pytest
 
 from credparser import CredParser
 from credparser import mutators
+from credparser import seed as seed_module
 from credparser.errors import *
 from credparser.config import CredParserConfig, load_config, config
+from credparser.seed import MasterSeed
+from .seed_worker import deny_link, init_seed_worker
 from pathlib import Path
+import multiprocessing
+import os
+import secrets
 import shutil
+import threading
 
 # Set a test-specific path for the master_seed file
 TEST_SEED_PATH = Path(__file__).parent.parent / 'test_.credparser' / 'master.seed'
@@ -230,6 +237,126 @@ def test_credparser_reset_with_custom_signer():
     assert parser.username == "newuser"
     assert parser.password == "newpassword"
     assert parser.signer == "signer_b"
+
+
+# =============================================================================
+# Concurrent seed initialization (issue #4)
+# =============================================================================
+
+@pytest.fixture(params=['link', 'no_link'])
+def link_mode(request, monkeypatch) -> str:
+    ''' Run a test both with hard links and with the exclusive-create fallback '''
+    if request.param == 'no_link':
+        monkeypatch.setattr(os, 'link', deny_link)
+    return request.param
+
+
+def test_seed_create(tmp_path, link_mode):
+    seed_path = tmp_path / 'seed_dir' / 'master.seed'
+    seed = MasterSeed(allow_init=True, seed_path=seed_path).seed
+    assert len(seed) == 1024
+    assert MasterSeed(allow_init=False, seed_path=seed_path).seed == seed
+    # No temp files may be left behind, they contain the seed
+    assert os.listdir(seed_path.parent) == ['master.seed']
+    if os.name == 'posix':
+        assert seed_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_seed_create_race_keeps_existing_seed(tmp_path, monkeypatch, link_mode):
+    # Another process publishes its seed after our existence check has passed
+    seed_path = tmp_path / 'master.seed'
+    winner = b'w' * 1024
+    real_token_bytes = secrets.token_bytes
+
+    def lose_race(size: int) -> bytes:
+        seed_path.write_bytes(winner)
+        return real_token_bytes(size)
+
+    monkeypatch.setattr(secrets, 'token_bytes', lose_race)
+    master_seed = MasterSeed(allow_init=True, seed_path=seed_path)
+    assert seed_path.read_bytes() == winner
+    assert master_seed.seed == winner
+    assert os.listdir(tmp_path) == ['master.seed']
+
+
+def test_seed_never_visible_while_partial(tmp_path, monkeypatch):
+    # The seed path must not exist until the complete seed can be linked to it
+    seed_path = tmp_path / 'master.seed'
+    real_link = os.link
+    observed = []
+
+    def checked_link(src: str, dst: str) -> None:
+        observed.append((os.path.exists(dst), os.path.getsize(src)))
+        real_link(src, dst)
+
+    monkeypatch.setattr(os, 'link', checked_link)
+    MasterSeed(allow_init=True, seed_path=seed_path)
+    assert observed == [(False, 1024)]
+
+
+def test_seed_read_waits_for_pending_write(tmp_path):
+    # Without hard links, a new seed file is briefly empty while it is written
+    seed_path = tmp_path / 'master.seed'
+    seed_path.touch()
+    writer = threading.Timer(0.1, seed_path.write_bytes, args=(b's' * 1024,))
+    writer.start()
+    try:
+        master_seed = MasterSeed(allow_init=True, seed_path=seed_path)
+        assert master_seed.seed == b's' * 1024
+    finally:
+        writer.join()
+
+
+@pytest.mark.parametrize('size', [0, 1, 1023])
+def test_seed_too_short_fails(tmp_path, monkeypatch, size):
+    monkeypatch.setattr(seed_module, '_SHORT_SEED_WAIT', 0)
+    seed_path = tmp_path / 'master.seed'
+    seed_path.write_bytes(b's' * size)
+    with pytest.raises(InitFailure):
+        CredParser(username="user", password="password", seed_path=seed_path)
+    with pytest.raises(InitFailure):
+        CredParser(credentials="credential-string", seed_path=seed_path)
+    # The invalid seed is reported, never replaced
+    assert seed_path.read_bytes() == b's' * size
+
+
+@pytest.mark.parametrize('size', [1024, 1025, 4096])
+def test_seed_minimum_length_or_longer(tmp_path, size):
+    seed_path = tmp_path / 'master.seed'
+    seed_path.write_bytes(b's' * size)
+    encoded = CredParser(
+        username="user", password="password", seed_path=seed_path
+    ).credentials
+    parser = CredParser(credentials=encoded, seed_path=seed_path)
+    assert parser.password == "password"
+
+
+@pytest.mark.parametrize('mode', ['link', 'no_link'])
+def test_seed_concurrent_processes_agree(tmp_path, mode):
+    ctx = multiprocessing.get_context('spawn')
+    count = 8
+    barrier = ctx.Barrier(count)
+    results = ctx.Queue()
+    seed_path = tmp_path / 'seed_dir' / 'master.seed'
+    workers = [
+        ctx.Process(
+            target=init_seed_worker, args=(seed_path, mode, barrier, results)
+        )
+        for _ in range(count)
+    ]
+    try:
+        for worker in workers:
+            worker.start()
+        seeds = [results.get(timeout=60) for _ in workers]
+        for worker in workers:
+            worker.join(timeout=10)
+    finally:
+        # Never leave a stuck worker behind, it would hang the test run
+        for worker in workers:
+            if worker.is_alive():
+                worker.terminate()
+    assert set(seeds) == {seed_path.read_bytes()}
+    assert len(seeds[0]) == 1024
 
 
 # Cleanup fixture - runs after all tests complete

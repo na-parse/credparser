@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.3.0] - 2026-12-29
+
+### Changed
+
+- **Breaking:** a `master.seed` that is empty or shorter than 1024 bytes now raises `InitFailure`. Credential strings encoded with such a seed must be re-encoded with a valid one (#4)
+
+### Fixed
+
+- Concurrent first-time initialization could overwrite or partially read `master.seed`. The first process to create the seed now wins and the others use it (#4)
+
+---
+
 ## [1.1.0] - 2024-12-16
 
 ### Added

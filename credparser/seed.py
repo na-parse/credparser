@@ -7,10 +7,18 @@ import logging
 import os
 import secrets
 import stat
+import tempfile
+import time
 from pathlib import Path
 from .errors import InitFailure
 
 _logger = logging.getLogger(__name__)
+
+# Size of a generated seed, and the minimum accepted when reading one
+_SEED_LENGTH = 1024
+
+# Seconds to wait for another process to finish writing a short seed file
+_SHORT_SEED_WAIT = 1.0
 
 
 class MasterSeed():
@@ -65,11 +73,27 @@ class MasterSeed():
 
     @property
     def seed(self) -> bytes:
-        ''' Read and return the master_seed value as bytes '''
+        '''
+        Read and return the master_seed value as bytes
+
+        Raises InitFailure if the seed is shorter than _SEED_LENGTH
+        '''
         _logger.debug(f'Reading seed from {self.seed_path}')
         try:
-            with open(self.seed_path, 'rb') as f:
-                seed_data = f.read()
+            deadline = time.monotonic() + _SHORT_SEED_WAIT
+            while True:
+                with open(self.seed_path, 'rb') as f:
+                    seed_data = f.read()
+                if len(seed_data) >= _SEED_LENGTH:
+                    break
+                # Another process may still be writing the seed, see
+                # _write_seed_exclusive()
+                if time.monotonic() >= deadline:
+                    raise InitFailure(
+                        f'Invalid seed file {self.seed_path}: '
+                        f'{len(seed_data)} bytes, minimum is {_SEED_LENGTH}'
+                    )
+                time.sleep(0.01)
             _logger.debug(f'Seed read successfully, {len(seed_data)} bytes')
             return bytes(seed_data)
 
@@ -97,36 +121,72 @@ class MasterSeed():
             raise InitFailure(errmsg)
 
     def _create_seed_file(self) -> None:
-        ''' Create the credparse master seed file '''
-        # Ensure pathlib.Path class format for seed_path
-        seed_path = Path(self.seed_path)
+        '''
+        Create the credparse master seed file
+
+        Another process may be creating the same seed. The first one to publish
+          wins and an existing seed is never replaced, as that would orphan any
+          credential strings already encoded with it.
+        '''
+        # Resolve symlinks: write to the target rather than replace the link
+        seed_path = Path(os.path.realpath(self.seed_path))
         _logger.warning(f'Initializing new master seed: {seed_path}')
         try:
-            if os.path.exists(seed_path):
-                errmsg = f'Attempting to reinitialize existing seed: {str(self.seed_path)}'
-                raise InitFailure(errmsg)
-
-            # Create new seed file
-            _logger.debug('Generating 1024 bytes of random seed data')
-            seed_data = secrets.token_bytes(1024)
-
-            # Set umask temporarily to ensure secure creation
-            old_umask = os.umask(0o077)
+            _logger.debug(f'Generating {_SEED_LENGTH} bytes of random seed data')
+            seed_data = secrets.token_bytes(_SEED_LENGTH)
             try:
-                _logger.debug(f'Writing seed file: {seed_path}')
-                with open(seed_path, 'wb') as f:
-                    f.write(seed_data)
-            finally:
-                os.umask(old_umask)
-
-            # Verify/set file permissions
-            current_mode = stat.S_IMODE(os.stat(seed_path).st_mode)
-            if current_mode != 0o600:
-                _logger.debug(
-                    f'Adjusting file permissions from {oct(current_mode)} to 0o600'
-                )
-                os.chmod(seed_path, 0o600)
+                self._publish_seed(seed_path, seed_data)
+            except FileExistsError:
+                _logger.debug(f'Seed created by another process: {seed_path}')
+                # Verify that the seed data can be read
+                _ = self.seed
+                return
             _logger.debug(f'Seed file created successfully: {seed_path}')
 
         except (OSError, PermissionError) as e:
             raise InitFailure(f"Failed to create/secure seed file {seed_path}: {e}")
+
+    def _publish_seed(self, seed_path: Path, seed_data: bytes) -> None:
+        '''
+        Write the complete seed to a temp file, then hard link it into place
+
+        os.link() raises FileExistsError if seed_path exists. Do not swap it for
+          os.replace(), which would overwrite a seed that is already in use.
+        '''
+        # mkstemp creates the file as 0o600, regardless of umask
+        fd, tmp_path = tempfile.mkstemp(dir=seed_path.parent, prefix='.master.seed.')
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                f.write(seed_data)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.link(tmp_path, seed_path)
+            except FileExistsError:
+                raise
+            except (OSError, AttributeError) as e:
+                # Not every filesystem or platform supports hard links
+                _logger.debug(f'Hard link failed, using exclusive create: {e}')
+                self._write_seed_exclusive(seed_path, seed_data)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError as e:
+                _logger.warning(f'Unable to remove temp seed file {tmp_path}: {e}')
+
+    def _write_seed_exclusive(self, seed_path: Path, seed_data: bytes) -> None:
+        '''
+        Write the seed directly, raises FileExistsError if seed_path exists
+
+        Never overwrites a seed, but unlike a hard link the file is visible
+          while still incomplete. The seed property waits for the write to land.
+        '''
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+        fd = os.open(seed_path, flags, 0o600)
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                f.write(seed_data)
+        except OSError:
+            # Don't leave a truncated seed for later runs to pick up
+            os.unlink(seed_path)
+            raise
